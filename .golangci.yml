@@ -1,0 +1,22 @@
+version: "2"
+
+linters:
+  enable:
+    - errorlint
+    - misspell
+    - revive
+  settings:
+    revive:
+      rules:
+        - name: exported
+        - name: package-comments
+        - name: var-declaration
+        - name: error-strings
+        - name: error-return
+        - name: context-as-argument
+        - name: indent-error-flow
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

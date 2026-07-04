@@ -1,0 +1,18 @@
+# Build output
+/bin/
+/dist/
+
+# Root-level compiled binaries (anchored so cmd/ sources are not ignored)
+/devissuer
+/notes-server
+
+# Test and coverage artifacts
+*.out
+*.test
+coverage.txt
+coverage.out
+*.coverprofile
+
+# Editors
+.idea/
+.vscode/
