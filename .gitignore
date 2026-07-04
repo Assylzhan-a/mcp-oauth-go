@@ -2,10 +2,6 @@
 /bin/
 /dist/
 
-# Root-level compiled binaries (anchored so cmd/ sources are not ignored)
-/devissuer
-/notes-server
-
 # Test and coverage artifacts
 *.out
 *.test
