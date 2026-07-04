@@ -465,3 +465,62 @@ func TestNewContextCancelled(t *testing.T) {
 		t.Fatalf("New succeeded with a cancelled context")
 	}
 }
+
+// TestVerifyTransientJWKSFailureIsNot401 covers the 401-vs-500 distinction: a
+// token whose key cannot be resolved because the JWKS refresh itself failed is
+// a server-side problem, so the error must NOT unwrap to auth.ErrInvalidToken
+// (which RequireBearerToken maps to 401). A plain unknown kid with a healthy
+// JWKS endpoint remains an invalid-token 401.
+func TestVerifyTransientJWKSFailureIsNot401(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	h := &jwksHandler{body: jwksJSON(t, rsaJWK("rsa-1", &key.PublicKey))}
+	srv := httptest.NewServer(h)
+
+	v, err := New(context.Background(), Options{
+		Issuer:             testIssuer,
+		Audience:           testAudience,
+		JWKSURL:            srv.URL,
+		RefreshMinInterval: time.Nanosecond, // let the unknown-kid refresh run
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Token signed by the known key but under an unknown kid, forcing a refresh.
+	token := signRS256(t, key, "rsa-rotated", baseClaims(time.Now()))
+
+	// JWKS endpoint down: the refresh fails, so the verifier cannot know
+	// whether the token is valid.
+	srv.Close()
+	_, err = v.Verify(context.Background(), token, nil)
+	if err == nil {
+		t.Fatal("Verify succeeded with an unresolvable key")
+	}
+	if isInvalidToken(err) {
+		t.Fatalf("transient JWKS failure classified as invalid token (401): %v", err)
+	}
+
+	// Control: with a healthy endpoint the same unknown kid IS an invalid token.
+	h2 := &jwksHandler{body: jwksJSON(t, rsaJWK("rsa-1", &key.PublicKey))}
+	srv2 := httptest.NewServer(h2)
+	defer srv2.Close()
+	v2, err := New(context.Background(), Options{
+		Issuer:             testIssuer,
+		Audience:           testAudience,
+		JWKSURL:            srv2.URL,
+		RefreshMinInterval: time.Nanosecond,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = v2.Verify(context.Background(), token, nil)
+	if err == nil {
+		t.Fatal("Verify succeeded with an unknown kid")
+	}
+	if !isInvalidToken(err) {
+		t.Fatalf("unknown kid with healthy JWKS should be an invalid token, got: %v", err)
+	}
+}

@@ -157,3 +157,51 @@ func TestHandlerValidatesConfig(t *testing.T) {
 func stubVerifier(context.Context, string, *http.Request) (*auth.TokenInfo, error) {
 	return &auth.TokenInfo{Expiration: time.Now().Add(time.Hour)}, nil
 }
+
+func TestBodyCap(t *testing.T) {
+	big := strings.Repeat("x", int(mcpoauth.DefaultMaxBodyBytes)+1)
+
+	t.Run("oversized declared body rejected before auth", func(t *testing.T) {
+		srv := httptest.NewServer(newHandler(t))
+		defer srv.Close()
+
+		// No Authorization header on purpose: the cap is the outermost layer
+		// and must reject without doing any token work.
+		resp, err := http.Post(srv.URL+"/", "application/json", strings.NewReader(big))
+		if err != nil {
+			t.Fatalf("POST: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413", resp.StatusCode)
+		}
+	})
+
+	t.Run("negative MaxBodyBytes disables the cap", func(t *testing.T) {
+		protected := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})
+		h, err := mcpoauth.Handler(context.Background(), protected, mcpoauth.Config{
+			Issuer:       issuer,
+			ResourceURL:  resource,
+			Verifier:     stubVerifier,
+			MaxBodyBytes: -1,
+		})
+		if err != nil {
+			t.Fatalf("Handler: %v", err)
+		}
+		srv := httptest.NewServer(h)
+		defer srv.Close()
+
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/", strings.NewReader(big))
+		req.Header.Set("Authorization", "Bearer anything")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200 with the cap disabled", resp.StatusCode)
+		}
+	})
+}

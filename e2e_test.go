@@ -16,6 +16,7 @@ import (
 
 	"github.com/Assylzhan-a/mcp-oauth-go/devissuer"
 	"github.com/Assylzhan-a/mcp-oauth-go/internal/notesserver"
+	"github.com/Assylzhan-a/mcp-oauth-go/ratelimit"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -306,4 +307,78 @@ func (b *lockedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+// TestEndToEndRateLimit proves the per-subject limiter sits inside the bearer
+// gate: a valid token is throttled once it exhausts its burst, and the 429
+// carries a Retry-After hint.
+func TestEndToEndRateLimit(t *testing.T) {
+	ctx := context.Background()
+
+	iss, err := devissuer.New(devissuer.Options{})
+	if err != nil {
+		t.Fatalf("devissuer.New: %v", err)
+	}
+	ds := httptest.NewServer(iss.Handler())
+	defer ds.Close()
+
+	limiter, err := ratelimit.New(ratelimit.Options{RPS: 1, Burst: 2})
+	if err != nil {
+		t.Fatalf("ratelimit.New: %v", err)
+	}
+
+	var delegate atomic.Pointer[http.Handler]
+	nts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := delegate.Load()
+		if h == nil {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		(*h).ServeHTTP(w, r)
+	}))
+	defer nts.Close()
+
+	handler, err := notesserver.NewHandler(ctx, notesserver.Options{
+		Issuer:    ds.URL,
+		Resource:  nts.URL,
+		RateLimit: limiter,
+	})
+	if err != nil {
+		t.Fatalf("notesserver.NewHandler: %v", err)
+	}
+	delegate.Store(&handler)
+
+	token := mintToken(t, ds.URL, "throttled-client", "notes:read", nts.URL)
+
+	post := func() *http.Response {
+		body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"0"}}}`
+		req, err := http.NewRequest(http.MethodPost, nts.URL, strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("build request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		return resp
+	}
+
+	for i := range 2 {
+		resp := post()
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests {
+			t.Fatalf("request %d within burst was throttled", i+1)
+		}
+	}
+	resp := post()
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status = %d after burst, want 429", resp.StatusCode)
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Error("429 response has no Retry-After header")
+	}
 }

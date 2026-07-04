@@ -16,6 +16,7 @@ package jwtverify
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -126,8 +127,15 @@ func New(ctx context.Context, opts Options) (*Verifier, error) {
 }
 
 // Verify implements [auth.TokenVerifier]. It returns a TokenInfo on success, or
-// an error that unwraps to [auth.ErrInvalidToken] on any validation failure so
-// that auth.RequireBearerToken maps it to HTTP 401.
+// an error that unwraps to [auth.ErrInvalidToken] when the token itself is
+// rejected, so that auth.RequireBearerToken maps it to HTTP 401.
+//
+// A failure of the verifier's own infrastructure — the JWKS could not be
+// refreshed to resolve the token's key — is deliberately NOT marked
+// ErrInvalidToken: the token may be perfectly valid, and telling the client
+// "invalid token" would send it off to re-authenticate for nothing. Such
+// errors surface as HTTP 500 from RequireBearerToken instead, which a client
+// treats as retryable.
 func (v *Verifier) Verify(ctx context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
 	parser := jwt.NewParser(
 		jwt.WithValidMethods(v.algorithms),
@@ -140,6 +148,10 @@ func (v *Verifier) Verify(ctx context.Context, token string, _ *http.Request) (*
 
 	claims := jwt.MapClaims{}
 	if _, err := parser.ParseWithClaims(token, claims, v.keyFunc(ctx)); err != nil {
+		var te *transientError
+		if errors.As(err, &te) {
+			return nil, fmt.Errorf("jwtverify: cannot verify token right now: %w", te.err)
+		}
 		return nil, fmt.Errorf("%w: %w", auth.ErrInvalidToken, err)
 	}
 
@@ -156,6 +168,14 @@ func (v *Verifier) Verify(ctx context.Context, token string, _ *http.Request) (*
 	return info, nil
 }
 
+// transientError marks a verification failure caused by the verifier's own
+// infrastructure rather than by the token. Verify keeps such errors out of the
+// ErrInvalidToken chain so they do not surface to the client as a 401.
+type transientError struct{ err error }
+
+func (e *transientError) Error() string { return e.err.Error() }
+func (e *transientError) Unwrap() error { return e.err }
+
 // keyFunc resolves the verification key for a parsed token, refreshing the JWKS
 // at most once (subject to the rate limit) when the key id is unknown.
 func (v *Verifier) keyFunc(ctx context.Context) jwt.Keyfunc {
@@ -171,7 +191,9 @@ func (v *Verifier) keyFunc(ctx context.Context) jwt.Keyfunc {
 			return key, nil
 		}
 		if refreshErr != nil {
-			return nil, fmt.Errorf("JWKS refresh failed: %w", refreshErr)
+			// The key might exist upstream; we just could not fetch it. This is
+			// the server's problem, not the token's.
+			return nil, &transientError{fmt.Errorf("JWKS refresh failed: %w", refreshErr)}
 		}
 		if kid == "" {
 			return nil, fmt.Errorf("token has no key id and the signing key is ambiguous")

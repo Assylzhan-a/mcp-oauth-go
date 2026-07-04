@@ -14,6 +14,7 @@ import (
 
 	mcpoauth "github.com/Assylzhan-a/mcp-oauth-go"
 	"github.com/Assylzhan-a/mcp-oauth-go/audit"
+	"github.com/Assylzhan-a/mcp-oauth-go/ratelimit"
 	"github.com/Assylzhan-a/mcp-oauth-go/toolscope"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -35,6 +36,8 @@ type Options struct {
 	Logger *slog.Logger
 	// HTTPClient is used for JWKS/metadata discovery. Optional.
 	HTTPClient *http.Client
+	// RateLimit, when non-nil, throttles requests per token subject. Optional.
+	RateLimit *ratelimit.Limiter
 }
 
 // NewHandler builds the full HTTP handler for the notes server: an MCP server
@@ -79,6 +82,7 @@ func NewHandler(ctx context.Context, opts Options) (http.Handler, error) {
 		ResourceURL:     opts.Resource,
 		ScopesSupported: []string{ScopeRead, ScopeWrite},
 		HTTPClient:      opts.HTTPClient,
+		RateLimit:       opts.RateLimit,
 	})
 }
 

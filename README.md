@@ -1,8 +1,9 @@
 # mcp-oauth-go
 
 OAuth 2.1 resource-server toolkit for Go MCP servers: audience-validated JWT
-verification, per-tool scope enforcement, and per-call audit logging on top of
-the official [MCP Go SDK](https://github.com/modelcontextprotocol/go-sdk).
+verification, per-tool scope enforcement, per-subject rate limiting, and
+per-call audit logging on top of the official
+[MCP Go SDK](https://github.com/modelcontextprotocol/go-sdk).
 
 ## Why
 
@@ -30,6 +31,7 @@ development.
 | JWT signature / issuer / expiry checks    | RFC 7519 / 7515  | this library (`jwtverify`)               |
 | Per-tool scope enforcement                | application-level| this library (`toolscope`)               |
 | Per-call audit trail                      | operational      | this library (`audit`)                   |
+| Per-subject rate limit, body size cap     | operational      | this library (`ratelimit`, `mcpoauth`)   |
 | Token issuance                            | RFC 6749         | your IdP (or the bundled dev issuer)     |
 
 ## Install
@@ -157,6 +159,9 @@ policy := toolscope.New().
 // Audit every tool call.
 auditor := audit.New(slog.Default())
 
+// Throttle per token subject: 10 sustained requests/second, burst of 20.
+limiter, err := ratelimit.New(ratelimit.Options{RPS: 10, Burst: 20})
+
 server := mcp.NewServer(&mcp.Implementation{Name: "notes", Version: "1.0.0"}, nil)
 // Audit is added first so it sits outside the scope enforcer and can record denials.
 server.AddReceivingMiddleware(auditor.Middleware(), policy.Middleware())
@@ -170,6 +175,8 @@ handler, err := mcpoauth.Handler(ctx, streamable, mcpoauth.Config{
     ResourceURL:     "https://mcp.example.com",
     ScopesSupported: []string{"notes:read", "notes:write"},
     Verifier:        verifier.Verify, // omit to have mcpoauth build the verifier for you
+    RateLimit:       limiter,         // optional; throttled requests get 429 + Retry-After
+    // MaxBodyBytes defaults to 1 MiB; negative disables the cap.
 })
 ```
 
@@ -184,9 +191,13 @@ client
   v
 mcpoauth.Handler (http.Handler)
   +- GET /.well-known/oauth-protected-resource -> RFC 9728 metadata (SDK)
-  \- everything else -> auth.RequireBearerToken(verifier)
+  \- everything else -> body size cap (413 before any token work)
+                          v
+                        auth.RequireBearerToken(verifier)
                           |  verifier = jwtverify.Verifier
                           |            (JWKS cache; iss / aud / exp / alg checks)
+                          v
+                        ratelimit.Middleware  (per-subject bucket; 429 + Retry-After)
                           v
                         StreamableHTTPHandler  (attaches TokenInfo per request)
                           v
@@ -200,6 +211,7 @@ Packages:
 - `jwtverify` - JWKS-backed `auth.TokenVerifier`.
 - `toolscope` - per-tool scope policy and enforcement middleware.
 - `audit` - one structured log line per tool call.
+- `ratelimit` - per-subject token-bucket limiter, keyed by the verified token subject.
 - `devissuer` + `cmd/devissuer` - the local dev token issuer.
 - `cmd/notes-server` - the example server.
 
@@ -218,6 +230,21 @@ Packages:
 - **Audit is the outermost middleware.** It installs a small per-call state that
   the scope enforcer marks on a denial, which lets the log distinguish `denied`
   from an ordinary tool `error` even though both reach the client as a result.
+- **The rate limit runs inside the bearer gate and keys on the verified
+  subject.** Keying on IP or a client-supplied header lets a caller dodge the
+  limit or poison someone else's bucket; the verified `sub` claim does neither.
+  A request that reaches the limiter without a subject fails closed (500),
+  because that is server miswiring, not client behavior. The limiter is
+  in-process: behind N replicas the effective rate is N times the configured
+  rate.
+- **A JWKS outage is not an invalid token.** If the verifier cannot refresh the
+  key set to resolve a token's key id, the error deliberately does not unwrap
+  to `auth.ErrInvalidToken`, so the client sees a retryable 500 rather than a
+  401 telling it to throw away a possibly valid token and re-authenticate.
+- **Bodies are capped before token work.** Rate limiting bounds request count,
+  not size; without a cap one authenticated caller could buffer arbitrarily
+  large JSON-RPC bodies server-side. Oversized declared lengths get 413 before
+  signature verification; chunked bodies are capped at read time.
 - **JWKS parsing uses only the standard library.** RSA and EC keys are rebuilt
   from JWK JSON with `crypto/rsa`, `crypto/ecdsa`, and `math/big`; no extra
   dependency. An unknown key id triggers at most one rate-limited refresh.
